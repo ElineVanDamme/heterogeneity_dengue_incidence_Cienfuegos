@@ -1,0 +1,1484 @@
+---
+title: "R code paper Spatiotemporal heterogeneity of dengue incidence in the municipality of Cienfuegos, Cuba: 2011-2022"
+---
+Last modified: 20/04/2026
+
+```{r}
+rm(list=ls())
+```
+
+```{r message=F, warning=F}
+library(readxl)
+library(writexl)
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(MASS) #for negative binomial regression modelling
+library(ciTools) #for prediction interval estimation nb models
+library(tidyr) #for complete function
+library(irr)  # for kendall function
+library(sf)
+library(rstatix) #for shapiro test
+```
+
+# DATA PREPARATION
+## Loading the datasets
+```{r}
+DENV_data <- read_excel("Data/DENV_spatialDB_11-22.xlsx")
+SE_calendar <- read_excel("Data/SE_calendar_11-22.xlsx")
+days_peryear <- read_excel("Data/days_per_year_11-22.xlsx")
+```
+
+## Aggregating line list to temporal time series per SE:
+```{r}
+#Count dengue cases per SE
+DENV_temp_db <- DENV_data %>%
+  count(SE_consec, name = "Cases")
+
+#Join calendar + cases and fill missing weeks with 0
+DENV_temp_db <- SE_calendar %>%
+  left_join(DENV_temp_db, by = "SE_consec") %>%
+  mutate(Cases = replace_na(Cases, 0)) %>%
+  arrange(SE_consec)
+```
+
+## Aggregating line list to spatiotemporal time series per SE and per AGE GROUP:
+```{r}
+#Count dengue cases per SE,CP and Age group
+cases_SE_CP_AGE <- DENV_data %>%
+  count(SE_consec, CP, Age_Gr, name = "Cases")
+
+#Map possible combinations
+ages <- c("0","1","2","3","4","5-9","10-14","15-19","20-24","25-29","30-34","35-39","40-44","45-49","50-54","55-59","60-64","65-69","70-74","75-79","80-84","85+")
+full_grid <- expand_grid(SE_consec = SE_calendar$SE_consec, CP = unique(DENV_data$CP), Age_Gr = ages)
+
+#Join and fill zeros
+DENV_data_CP_AGEGR_SE <- full_grid %>%
+  left_join(cases_SE_CP_AGE,by = c("SE_consec","CP","Age_Gr")) %>%
+  left_join(SE_calendar, by = "SE_consec") %>%
+  mutate(Cases = replace_na(Cases, 0),Age_Gr = factor(Age_Gr, levels = ages))
+```
+
+
+# EXPLORATION OF DATA COMPLETENESS
+```{r}
+cat(paste0("Total cases 2011-2022: ", nrow(DENV_data),"\n"))
+#cat prints on single line
+
+#any(is.na(DENV_data$CP))
+cat(paste0("Cases with missing CP information: ", sum(DENV_data$CP=="Unknown"),"\n"))
+cat(paste0("Percentage cases with missing CP info: ", round(100*sum(DENV_data$CP == "Unknown") / nrow(DENV_data), 2),"\n"))
+
+#any(is.na(DENV_data$Age_Gr))
+cat(paste0("Cases with missing age information: ", sum(DENV_data$Age_Gr=="Unknown"),"\n"))
+cat(paste0("Percentage cases with missing age info: ", round(100*sum(DENV_data$Age_Gr == "Unknown") / nrow(DENV_data), 2),"\n"))
+
+cat(paste0("Cases with missing CP AND age information: ", sum(DENV_data$Age_Gr=="Unknown" & DENV_data$CP=="Unknown"),"\n"))
+cat(paste0("Percentage cases with missing age info: ", round(100*sum(DENV_data$Age_Gr=="Unknown" & DENV_data$CP=="Unknown") / nrow(DENV_data), 2),"\n"))
+```
+
+# DETECTION OF PERIODS WITH INCREASED CASES
+
+## Smoothing of DENV temporal timeseries
+```{r}
+moving_average <- function(X, baseline, method = c("backward", "forward", "centered")) {
+  # Input checks
+  if (!is.numeric(X)) stop("X must be numeric")
+  if (baseline < 1) stop("baseline must be >= 1")
+  method <- match.arg(method)
+  
+  n <- length(X)
+  S <- numeric(n)
+  
+  if (method == "backward") {
+    for (i in 1:n) {
+      if (i < baseline) {
+        S[i] <- mean(X[1:i])
+      } else {
+        S[i] <- mean(X[(i - baseline + 1):i])
+      }
+    }
+    
+  } else if (method == "forward") {
+    for (i in 1:n) {
+      if (i > n - baseline + 1) {
+        S[i] <- mean(X[i:n])
+      } else {
+        S[i] <- mean(X[i:(i + baseline - 1)])
+      }
+    }
+    
+  } else if (method == "centered") {
+    # Ensure odd window for symmetry
+    if (baseline %% 2 == 0) {
+      warning("Even baseline reduced by 1 for centered smoothing")
+      baseline <- baseline - 1
+    }
+    k <- (baseline - 1) / 2
+    
+    for (i in 1:n) {
+      start <- max(1, i - k)
+      end <- min(n, i + k)
+      S[i] <- mean(X[start:end])
+    }
+  }
+  
+  return(S)
+}
+```
+
+We use forward smoothing with a smoothing window of 2 to account for possible reporting delays of 0.5-1 week.
+```{r}
+DENV_temp_db$Cases_smooth_F2 <- moving_average(DENV_temp_db$Cases, baseline=2, method="forward")
+```
+
+```{r}
+barplot(data=DENV_temp_db, Cases~SE_consec,main="Cases")
+barplot(data=DENV_temp_db, Cases_smooth_F2~SE_consec,main="Smoothed DENV cases (forward moving average, BL=2)")
+```
+
+## Modelling the baseline
+The baseline threshold is modelled as the 99.99% upper quantile of a negative binomial regression model, fitted on cases observed during baseline periods, identified based on local expert opinion 
+
+Periods considered background/baseline:
+- ZIKA outbreak: May 2016 (SE 18; SE_consec 234) to December 2017 (SE 52; SE_consec 320)
+- SARS-CoV2 outbreak: April 2020 (SE 14; SE_consec 438) to April 2021 (SE 17; SE_consec 493)
+
+```{r}
+ggplot(data=DENV_temp_db, aes(x=SE_consec, y=Cases)) + geom_bar(stat='identity') + geom_vline(xintercept = c(233.5,320.5), color = "red", lwd=0.65,lty=2) + geom_vline(xintercept = c(437.5, 493.5), color = "blue", lwd=0.65,lty=2) + annotate("text", x=282, y=50, label= "B1", col="red", size=3) + annotate("text", x=467, y=50, label= "B2", col="blue", size=3)+ theme_light() + ggtitle("Identification of baseline periods DENV cases 2011-2022") + xlab("Cumulative statistical week") + ylab("Smoothed DENV cases") + theme(plot.title = element_text(hjust = 0.5))
+```
+Negative binomial model:
+```{r}
+negbin_comB <- glm.nb(Cases ~ 1, data=DENV_temp_db[DENV_temp_db$SE_consec %in% c(438:493,234:320),])
+
+summary(negbin_comB)
+```
+Goodness of fit testing:
+
+Visual inspection:
+```{r}
+fitdistr(DENV_temp_db[DENV_temp_db$SE_consec %in% 430:483,]$Cases,"negative binomial")$estimate
+
+mybinwidth <- 1
+df <- DENV_temp_db[DENV_temp_db$SE_consec %in% c(438:493,234:320),]
+ggplot() + geom_bar(data=df, aes(x=Cases), width=mybinwidth,colour = "black", fill = "white") + ggtitle("Distribution baseline counts (Combined BL)") + stat_function(aes(color = "blue"),fun=function(x,size, mu) mybinwidth* nrow(df)*dnbinom(x,size = size, mu = mu), args=fitdistr(df$Cases,"negative binomial")$estimate, xlim=c(0,17),n=18) + scale_color_manual("Distribution", values=c(blue="blue"), labels=c("Negative Binomial"))
+```
+
+```{r}
+# Extract residual deviance and df
+res_dev <- negbin_comB$deviance
+df_res <- negbin_comB$df.residual
+
+# p-value: large p-value = good fit
+p_value_dev <- 1 - pchisq(res_dev, df_res)
+cat("Residual deviance:", res_dev, "on", df_res, "df; p =", p_value_dev, "\n")
+```
+
+```{r}
+check_nb_fit <- function(model, data, formula, B = 1000) {
+  if (!inherits(model, "negbin")) stop("Model must be a glm.nb object.")
+  
+  # Extract residual df
+  df_res <- model$df.residual
+  
+  # ----------------------
+  # 1. Deviance test (chi-square approx)
+  # ----------------------
+  res_dev <- model$deviance
+  p_dev <- 1 - pchisq(res_dev, df_res)
+  
+  # ----------------------
+  # 2. Pearson chi-square test
+  # ----------------------
+  pearson_chi2 <- sum(residuals(model, type = "pearson")^2)
+  p_pearson <- 1 - pchisq(pearson_chi2, df_res)
+  
+  # ----------------------
+  # 3. Parametric bootstrap for deviance
+  # ----------------------
+  obs_dev <- res_dev
+  sim_devs <- numeric(B)
+  
+  for (i in 1:B) {
+    y_sim <- rnbinom(n = nrow(data),
+                     mu = fitted(model),
+                     size = model$theta)
+    sim_model <- MASS::glm.nb(formula, data = data.frame(data, Cases = y_sim))
+    sim_devs[i] <- sim_model$deviance
+  }
+  
+  p_boot <- mean(sim_devs >= obs_dev)
+  
+  # ----------------------
+  # 4. Residual plots
+  # ----------------------
+  par(mfrow = c(1, 2))
+  plot(fitted(model), residuals(model, type = "deviance"),
+       xlab = "Fitted values", ylab = "Deviance residuals",
+       main = "Deviance residuals vs Fitted")
+  abline(h = 0, col = "red")
+  
+  plot(fitted(model), residuals(model, type = "pearson"),
+       xlab = "Fitted values", ylab = "Pearson residuals",
+       main = "Pearson residuals vs Fitted")
+  abline(h = 0, col = "red")
+  par(mfrow = c(1, 1))
+  
+  
+  # ----------------------
+  # Results
+  # ----------------------
+  cat("Goodness-of-fit tests for Negative Binomial Model:\n\n")
+  cat("Residual deviance test (chi-square approx):\n")
+  cat("  Deviance =", res_dev, " on", df_res, "df, p =", p_dev, "\n\n")
+  
+  cat("Pearson chi-square test:\n")
+  cat("  Pearson =", pearson_chi2, " on", df_res, "df, p =", p_pearson, "\n\n")
+  
+  cat("Bootstrap deviance test (", B, " sims):\n", sep = "")
+  cat("  p =", p_boot, "\n\n")
+  
+
+  # Return invisibly
+  invisible(list(
+    deviance_p = p_dev,
+    pearson_p = p_pearson,
+    bootstrap_p = p_boot,
+    sim_devs = sim_devs
+  ))
+}
+```
+
+
+```{r}
+library(MASS)
+check_nb_fit(negbin_comB, data = DENV_temp_db[DENV_temp_db$SE_consec %in% c(234:320,438:493),], formula = Cases ~ 1, B = 1000)
+```
+
+Generating a prediction interval on the fitted model:
+```{r}
+#expansion of ciTools function
+prediction_interval_nb <- function (y, fit, nSims, nPreds, alpha=.05) 
+{
+  sims <- ciTools:::get_negbin_sims(fit, nSims)
+  sim_response <- matrix(0, ncol = nSims, nrow = nPreds)
+  for (i in 1:nSims) {
+    yhat <- exp(sims@coef[i])
+    sim_response[,i] <- MASS::rnegbin(n = nPreds, mu = yhat, theta = fit$theta)
+  }
+  t(round(apply(sim_response, 1, function(x)quantile(x, probs=c(alpha/2, 1-alpha/2)))))
+}
+```
+
+```{r}
+set.seed(1)
+PIs <- prediction_interval_nb(y = DENV_temp_db$Cases,fit = negbin_comB, nSims = 1000, alpha = .002, nPreds=580)
+head(PIs)
+TH_comB <- max(PIs[,2])
+TH_comB
+```
+
+
+## Detection of periods with increased cases 
+- Consecutive stretches of cases, meaning that there is no gap with 0 cases, are considered the same period. If in at least 3 consecutive weeks during that period the F2_smoothed_cases exceed the baseline threshold, the period is considered an increase. If not, the period is considered baseline. 
+- Consecutive baseline periods are joined. If there are max 2 weeks in between an increase period and a period in which cases exceed the baseline, the additional cases are joined to the increase period
+
+Note: comparison with the baseline is performed on smoothed cases (forward smoothing, window 2) to compensate possible reporting delays (common during holiday periods or overwhelmed health system capacity)
+
+
+```{r}
+#Splitting DBs into different periods based on occurrence of 0 counts in CASES
+weeks <- DENV_temp_db$SE_consec
+max_week <- weeks[length(weeks)]
+
+Periods_Crude <- data.frame()
+p <- 1
+pstart <- weeks[1]
+
+for (i in 2:nrow(DENV_temp_db)){
+  if (DENV_temp_db$Cases[i]==0 | (!(DENV_temp_db$Cases[i]==0) & DENV_temp_db$Cases[i-1]==0)){
+    pend <- weeks[i-1]
+    Periods_Crude <- rbind(Periods_Crude, data.frame(Period=p, Start_week=pstart, End_week=pend))
+    p <- p+1
+    pstart <- weeks[i]
+  }
+}
+#Last period needs to be added manually
+Periods_Crude <- rbind(Periods_Crude,data.frame(Period=p, Start_week=pstart, End_week=weeks[length(weeks)])) 
+
+#Detection as baseline/increase based on F2_SMOOTHED_CASES
+Periods_Crude$Type <- NA
+for (i in 1:nrow(Periods_Crude)){
+  #Inspect cases and smoothed cases during period under evaluation
+  cases <- DENV_temp_db$Cases[DENV_temp_db$SE_consec %in% Periods_Crude$Start_week[i]:Periods_Crude$End_week[i]]
+  smoothed_cases <- DENV_temp_db$Cases_smooth_F2[DENV_temp_db$SE_consec %in% Periods_Crude$Start_week[i]:Periods_Crude$End_week[i]]
+  
+  #Look whether threshold is surpassed in at least 3 consecutive weeks
+  above <- smoothed_cases > TH_comB #True or False values
+  consec_above <- rle(above) #run length encoding: identifies consecutive stretches of values
+  if (any(consec_above$values & consec_above$lengths >= 3)) { #stretch of True values of length>=3
+    Periods_Crude$Type[i] <- "Increase"
+  } else if (any(cases>TH_comB)){
+    Periods_Crude$Type[i] <- "Possible"
+  } else {
+    Periods_Crude$Type[i] <- "Baseline"
+  }
+}
+
+#Joining consecutive baseline patches,  & joining increases or possibles to increases max 2 weeks apart
+DENV_Periods <- Periods_Crude[1,]
+
+if(DENV_Periods$Type[1]=="Increase"){
+  Endweek_last_I <- DENV_Periods$End_week[1]
+  Period_NR_last_I <- 1
+} else {
+  Endweek_last_I <- -Inf
+  Period_NR_last_I <- 0
+}
+
+startweek_last_Possible <- NA #for the case they precede an increase
+endweek_last_Possible <- NA
+Period_NR_last_Possible <- -5
+
+for (i in 2:nrow(Periods_Crude)){
+  
+  if (Periods_Crude$Type[i]=="Baseline"){
+    if (DENV_Periods$Type[nrow(DENV_Periods)]=="Baseline"){
+      DENV_Periods$End_week[nrow(DENV_Periods)] <- Periods_Crude$End_week[i]
+    } else {
+      DENV_Periods <- rbind(DENV_Periods, Periods_Crude[i,])
+    }
+    
+  } else if (Periods_Crude$Type[i]=="Increase"){
+    #Increase following another increase
+    if (Periods_Crude$Start_week[i]-Endweek_last_I<=3){ 
+      DENV_Periods$End_week[Period_NR_last_I] <- Periods_Crude$End_week[i]
+      DENV_Periods <- DENV_Periods[1:Period_NR_last_I,]
+    #Increase not following another increase
+    } else {
+      Increase_to_add <- Periods_Crude[i,]
+      # Check if there is a pending Possible that should be absorbed (then we would have to alter the startweek of this increase)
+      if (!is.na(startweek_last_Possible) && Periods_Crude$Start_week[i] - endweek_last_Possible <= 3) {
+        Increase_to_add$Start_week <- startweek_last_Possible
+        DENV_Periods <- DENV_Periods[1:Period_NR_last_Possible-1,]
+      }
+      DENV_Periods <- rbind(DENV_Periods, Increase_to_add)
+    }
+    Endweek_last_I <- Periods_Crude$End_week[i]
+    Period_NR_last_I <- nrow(DENV_Periods)
+    
+  } else if (Periods_Crude$Type[i]=="Possible"){
+    #'Possible' following an increase period, merge with that increase
+    if (Periods_Crude$Start_week[i]-Endweek_last_I<=3){
+      DENV_Periods$End_week[Period_NR_last_I] <- Periods_Crude$End_week[i]
+      DENV_Periods <- DENV_Periods[1:Period_NR_last_I,]
+    } else {
+      # Add 'Possible' as new baseline
+      DENV_Periods <- rbind(DENV_Periods, Periods_Crude[i,])
+      DENV_Periods$Type[nrow(DENV_Periods)] <- "Baseline"
+      # Store for later evaluation (to check if precedes increase)
+      startweek_last_Possible <- Periods_Crude$Start_week[i]
+      endweek_last_Possible   <- Periods_Crude$End_week[i]
+      Period_NR_last_Possible <- nrow(DENV_Periods)
+    }
+  }
+}
+
+#Reiterate through the periods to add adjacent Baselines (will occur if Possibles turned into Baselines)
+DENV_Periods2 <- DENV_Periods
+DENV_Periods <- DENV_Periods2[1,]
+for (i in 2:nrow(DENV_Periods2)){
+  if (DENV_Periods2$Type[i]=="Baseline"){
+    if (DENV_Periods$Type[nrow(DENV_Periods)]=="Baseline"){
+      DENV_Periods$End_week[nrow(DENV_Periods)] <- DENV_Periods2$End_week[i]
+    } else {
+      DENV_Periods <- rbind(DENV_Periods, DENV_Periods2[i,])
+    }
+  } else {
+    DENV_Periods <- rbind(DENV_Periods, DENV_Periods2[i,])
+  }
+}
+
+DENV_Periods$Period <- 1:nrow(DENV_Periods)
+row.names(DENV_Periods) <- DENV_Periods$Period
+
+DENV_Waves <- DENV_Periods %>% subset(Type=="Increase")
+DENV_Waves$Wave <- 1:nrow(DENV_Waves)
+row.names(DENV_Waves) <- DENV_Waves$Wave
+
+#Adding the information to the temporal DENV DB
+DENV_temp_db$Period <- NA
+DENV_temp_db$Period_type <- NA
+
+for (i in 1:nrow(DENV_temp_db)){
+  DENV_temp_db$Period[i] <- DENV_Periods$Period[DENV_Periods$Start_week<=DENV_temp_db$SE_consec[i] & DENV_Periods$End_week >=DENV_temp_db$SE_consec[i]]
+  DENV_temp_db$Period_type[i] <- DENV_Periods$Type[DENV_Periods$Start_week<=DENV_temp_db$SE_consec[i] & DENV_Periods$End_week >=DENV_temp_db$SE_consec[i]]
+}
+```
+
+
+Total cases and duration of every increase:
+```{r}
+DENV_Periods$Duration <- DENV_Periods$End_week-DENV_Periods$Start_week+1
+DENV_Periods$Cases <- NA
+for (i in 1:nrow(DENV_Periods)){
+  DENV_Periods$Cases[i] <- sum(DENV_temp_db$Cases[DENV_temp_db$Period==DENV_Periods$Period[i]])
+}
+
+DENV_Periods$Start_Year <- days_peryear$Year[match(DENV_Periods$Start_week, days_peryear$SE_consec)]
+DENV_Periods$Start_Month <- days_peryear$Month[match(DENV_Periods$Start_week, days_peryear$SE_consec)]
+DENV_Periods$End_Year <- days_peryear$Year[match(DENV_Periods$End_week, days_peryear$SE_consec)]
+DENV_Periods$End_Month <- days_peryear$Month[match(DENV_Periods$End_week, days_peryear$SE_consec)]
+```
+
+```{r}
+write_xlsx(DENV_Periods, "Data/Detected_periods_DENV11-22_v02032026.xlsx")
+```
+
+```{r}
+cat(paste0("Total dengue cases 2011-2022: ", sum(DENV_temp_db$Cases),"\n"))
+```
+
+
+Dengue Wave 1:
+```{r}
+DENV_temp_W1 <- subset(DENV_temp_db, Period==2)
+ggplot(data=DENV_temp_W1, aes(x=SE_consec, y=Cases)) + geom_bar(stat='identity')
+```
+```{r}
+DENV_temp_W1$Month <- days_peryear$Month[match(DENV_temp_W1$SE_consec, days_peryear$SE_consec)]
+
+DENVP1_peak_month_df <- DENV_temp_W1 %>% group_by(Year, Month) %>%  summarise(TotCases=sum(Cases), .groups = "drop") %>%
+  slice_max(order_by = TotCases, n = 1)
+peak_year <- DENVP1_peak_month_df$Year
+peak_month_value <- DENVP1_peak_month_df$Month
+
+DENVP1_peakweeks <- DENV_temp_W1 %>% filter(Year==peak_year, Month==peak_month_value)
+```
+Wave 1 ran from August 2012 to December 2012 with a total duration of 19 weeks, total cases: 587 with peak reporting in October 2012 (weekly cases ranging from 24 to 74)
+
+
+Dengue Wave 2:
+```{r}
+DENV_temp_W2 <- subset(DENV_temp_db, Period==4)
+ggplot(data=DENV_temp_W2, aes(x=SE_consec, y=Cases)) + geom_bar(stat='identity')
+```
+Here the data is too divided, let's take the 4 peak months and report cases in the absolute peak week
+```{r}
+DENV_temp_W2$Month <- days_peryear$Month[match(DENV_temp_W2$SE_consec, days_peryear$SE_consec)]
+
+DENVP2_peak_month_df <- DENV_temp_W2 %>% group_by(Year, Month) %>%  summarise(TotCases=sum(Cases), .groups = "drop") %>%
+  slice_max(order_by = TotCases, n = 4)
+peak_year <- unique(DENVP2_peak_month_df$Year)
+peak_month_value <- unique(DENVP2_peak_month_df$Month)
+DENVP2_peakweeks <- DENV_temp_W2 %>% filter(Year %in% peak_year, Month %in% peak_month_value)
+
+DENVP2_SINGLEpeakweek <- DENV_temp_W2 %>% filter(Cases==max(Cases))
+DENVP2_weeksover500 <- DENV_temp_W2 %>% filter(Cases>=500)
+```
+Wave 2: ran from December 2013 to August 2014 with a total duration of 38 weeks, total cases: 6890 with peak reporting from March to June 2024. In March, May and June there were weeks exceeding 500 case reports, with a maximum of 593 cases reported in the third week of May 2014. 
+
+
+Dengue Wave 3:
+```{r}
+DENV_temp_W3 <- subset(DENV_temp_db, Period==6)
+ggplot(data=DENV_temp_W3, aes(x=SE_consec, y=Cases)) + geom_bar(stat='identity')
+```
+```{r}
+DENV_temp_W3$Month <- days_peryear$Month[match(DENV_temp_W3$SE_consec, days_peryear$SE_consec)]
+
+DENVP3_peak_month_df <- DENV_temp_W3 %>% group_by(Year, Month) %>%  summarise(TotCases=sum(Cases), .groups = "drop") %>%
+  slice_max(order_by = TotCases, n = 2)
+peak_year <- unique(DENVP3_peak_month_df$Year)
+peak_month_value <- unique(DENVP3_peak_month_df$Month)
+
+DENVP3_peakweeks <- DENV_temp_W3 %>% filter(Year %in% peak_year, Month %in% peak_month_value)
+```
+Wave 3: ran from March 2015 to April 2016 with a total duration of 58 weeks, total cases: 2258 with peak reporting in July and August 2015 (weekly cases ranging from 87 to 219)
+
+
+Dengue Wave 4:
+```{r}
+DENV_temp_W4 <- subset(DENV_temp_db, Period==8)
+ggplot(data=DENV_temp_W4, aes(x=SE_consec, y=Cases)) + geom_bar(stat='identity')
+```
+```{r}
+DENV_temp_W4$Month <- days_peryear$Month[match(DENV_temp_W4$SE_consec, days_peryear$SE_consec)]
+
+DENVP4_peak_month_df <- DENV_temp_W4 %>% group_by(Year, Month) %>%  summarise(TotCases=sum(Cases), .groups = "drop") %>%
+  slice_max(order_by = TotCases, n = 2)
+peak_year <- unique(DENVP4_peak_month_df$Year)
+peak_month_value <- unique(DENVP4_peak_month_df$Month)
+
+DENVP4_peakweeks <- DENV_temp_W4 %>% filter(Year %in% peak_year, Month %in% peak_month_value)
+```
+Wave 4: ran from July 2018 to February 2019 with a total duration of 34 weeks, total cases: 2200 with peak reporting in November and December 2018 (weekly cases ranging from 63 to 298)
+
+
+Dengue Wave 5:
+```{r}
+DENV_temp_W5 <- subset(DENV_temp_db, Period==10)
+ggplot(data=DENV_temp_W5, aes(x=SE_consec, y=Cases)) + geom_bar(stat='identity')
+```
+```{r}
+DENV_temp_W5$Month <- days_peryear$Month[match(DENV_temp_W5$SE_consec, days_peryear$SE_consec)]
+
+DENVP5_peak_month_df <- DENV_temp_W5 %>% group_by(Year, Month) %>%  summarise(TotCases=sum(Cases), .groups = "drop") %>%
+  slice_max(order_by = TotCases, n = 1)
+peak_year <- unique(DENVP5_peak_month_df$Year)
+peak_month_value <- unique(DENVP5_peak_month_df$Month)
+
+DENVP5_peakweeks <- DENV_temp_W5 %>% filter(Year %in% peak_year, Month %in% peak_month_value)
+```
+Wave 5: ran from June 2019 to March 2020 with a total duration of 38 weeks, total cases: 757 with peak reporting in September 2019 (weekly cases ranging from 51 to 91)
+
+
+Dengue Wave 6:
+```{r}
+DENV_temp_W6 <- subset(DENV_temp_db, Period==12)
+ggplot(data=DENV_temp_W6, aes(x=SE_consec, y=Cases)) + geom_bar(stat='identity')
+```
+```{r}
+DENV_temp_W6$Month <- days_peryear$Month[match(DENV_temp_W6$SE_consec, days_peryear$SE_consec)]
+
+DENVP6_peak_month_df <- DENV_temp_W6 %>% group_by(Year, Month) %>%  summarise(TotCases=sum(Cases), .groups = "drop") %>%
+  slice_max(order_by = TotCases, n = 1)
+peak_year <- unique(DENVP6_peak_month_df$Year)
+peak_month_value <- unique(DENVP6_peak_month_df$Month)
+
+DENVP6_peakweeks <- DENV_temp_W6 %>% filter(Year %in% peak_year, Month %in% peak_month_value)
+```
+Wave 6: ran from March to December 2022 with a total duration of 39 weeks, total cases: 798 with peak reporting in August 2022 (weekly cases ranging from 46 to 116)
+
+
+Total cases outside waves:
+```{r}
+print("Total cases outside wave periods")
+sum(DENV_Periods$Cases[DENV_Periods$Type=="Baseline"]) #cases
+sum(DENV_Periods$Cases[DENV_Periods$Type=="Baseline"])*100/sum(DENV_Periods$Cases) #percentage of total cases
+
+print("Cases between wave 5 and 6")
+sum(DENV_Periods$Cases[DENV_Periods$Period==11]) #cases
+sum(DENV_Periods$Cases[DENV_Periods$Period==11])*100/sum(DENV_Periods$Cases) #percentage of total cases
+sum(DENV_Periods$Cases[DENV_Periods$Period==11])*100/sum(DENV_Periods$Cases[DENV_Periods$Type=="Baseline"]) #percentage of cases outside waves
+
+print("Cases outside waves apart from those between wave 5 and 6")
+sum(DENV_Periods$Cases[DENV_Periods$Type=="Baseline" & !(DENV_Periods$Period==11)]) #cases
+sum(DENV_Periods$Cases[DENV_Periods$Type=="Baseline" & !(DENV_Periods$Period==11)])*100/sum(DENV_Periods$Cases) #percentage of total cases
+```
+```{r}
+print("Max weekly cases P11")
+max(DENV_temp_db$Cases[DENV_temp_db$Period==11])
+sum(DENV_temp_db$Cases[DENV_temp_db$Period==11]>28)
+days_peryear[days_peryear$SE_consec %in% DENV_temp_db$SE_consec[DENV_temp_db$Cases>28 & DENV_temp_db$Period==11],] #Fourth week of September 2021
+```
+
+
+
+# VISUALISATION OF TEMPORAL TIMESERIES
+```{r}
+#Adding temporal timeseries label to the DENV_temp_db
+DENV_temp_db$Label <- ifelse(DENV_temp_db$Period_type=="Increase", "Wave periods", "Cases outside waves")
+```
+
+```{r}
+years <- 2012:2022
+year_breaks <- 9+52*0:(length(years)-1)
+cols=c("Wave periods"="#115E67", "Cases outside waves"="#B4D4DD")
+
+fig1_anot_COL <- ggplot(DENV_temp_db, aes(x=SE_consec, y=Cases)) + geom_bar(stat='identity', data=DENV_temp_db, aes(fill=Label)) + xlab("Year") + ylab("Cases per statistical week") + scale_fill_manual(values = cols) +theme_bw()+ theme(panel.grid = element_blank(), panel.border=element_rect(color='grey'), axis.text = element_text(size=21), axis.title=element_text(size=24,face="bold"),legend.text = element_text(size=18),legend.title = element_text(size=21, face="bold")) + scale_x_continuous(breaks=year_breaks,labels=years) + geom_vline(xintercept=9+52*0:length(years), color='lightgrey',linetype="dashed", lwd=0.4)+labs(fill="")
+
+library(ggpubr)
+fig1_legend <- as_ggplot(get_legend(fig1_anot_COL))
+fig1_anot_COL <- fig1_anot_COL + theme(legend.position = "none")
+
+fig1_anot_COL
+fig1_legend
+```
+
+```{r}
+ggsave(filename="Figures/Temporal curves/Arbovirus cases 11-22 ITM colors.png",fig1_anot_COL, width = 24, height = 6.8)
+ggsave(filename="Figures/Temporal curves/Arbovirus cases 11-22 ITM colors Legend.png",fig1_legend, width = 5, height = 1.5)
+```
+
+
+
+#CP-STRATIFIED INCIDENCE PER WAVE
+```{r}
+#Adding the information to Age and CP-stratified DENV DB
+DENV_data_CP_AGEGR_SE$Period <- NA
+DENV_data_CP_AGEGR_SE$Period_type <- NA
+
+for (i in 1:nrow(DENV_data_CP_AGEGR_SE)){
+  DENV_data_CP_AGEGR_SE$Period[i] <- DENV_Periods$Period[DENV_data_CP_AGEGR_SE$SE_consec[i] >= DENV_Periods$Start_week & DENV_data_CP_AGEGR_SE$SE_consec[i] <=DENV_Periods$End_week]
+  DENV_data_CP_AGEGR_SE$Period_type[i] <- DENV_Periods$Type[DENV_data_CP_AGEGR_SE$SE_consec[i] >= DENV_Periods$Start_week & DENV_data_CP_AGEGR_SE$SE_consec[i] <=DENV_Periods$End_week]
+}
+```
+
+```{r}
+write_xlsx(DENV_data_CP_AGEGR_SE, "Data/DENV11-22_cases_CP_AGE_GR_SE_v23012026.xlsx")
+```
+
+
+Summarising cases per CP
+```{r}
+DENV_cases_CP_Period <- DENV_data_CP_AGEGR_SE %>% group_by(Period,Period_type,CP) %>% summarise(Cases=sum(Cases)) %>% ungroup() 
+```
+
+Adding population data to calculate incidence
+```{r}
+Pop_byYear <- read_excel("Data/Population counts and proportions Municipio Cfgos_12-24_v16062025.xlsx", sheet="Population by Year")
+CP_prop <- read_excel("Data/Population counts and proportions Municipio Cfgos_12-24_v16062025.xlsx", sheet="Viviendas per CP")
+```
+
+```{r}
+week_to_year <- function(week) 2012 + (week - 1) %/% 52
+
+DENV_Periods <- DENV_Periods %>%
+  rowwise() %>%
+  mutate(
+    # Years spanned
+    start_year = week_to_year(Start_week),
+    end_year   = week_to_year(End_week)
+  ) %>%
+  ungroup() %>%
+  rowwise() %>%
+  do({
+    # Generate all weeks
+    weeks <- .$Start_week:.$End_week
+    years <- week_to_year(weeks)
+    
+    # Count weeks per year
+    counts <- as.data.frame(table(years)) %>%
+      rename(Year = years, Weeks = Freq) %>%
+      mutate(Year = as.integer(as.character(Year))) %>%
+      left_join(Pop_byYear, by = "Year")
+    
+    # Weighted mean
+    AvPop <- round(sum(counts$Weeks * counts$Population_Muni) / sum(counts$Weeks))
+    
+    data.frame(., AvPop = AvPop) # return row + AvPop
+  })
+```
+
+Total cumulative incidence per 100.000 inhabitants per Period
+```{r}
+DENV_Periods <- DENV_Periods %>%
+  mutate(IncidE5 = round(Cases/AvPop * 100000))
+```
+
+Population proportion Cienfuegos vs total Cuban population
+```{r}
+Pop_Cuba <- data.frame(Year = 2014:2022, Pop = c(11285000, 11275000, 11265000, 11247000, 11227000, 11202000, 11176000, 11122000, 11059000)) #source: PAHO dengue data
+average_pop_cuba <- mean(Pop_Cuba$Pop)
+average_pop_cfgos <- 171453
+
+pop_prop_cfgos <- average_pop_cfgos/average_pop_cuba
+pop_prop_cfgos
+1/pop_prop_cfgos
+
+dengue_reports_paho <- c(2522, 1691, 1836, 1248, 2128, 3259, 1419, 1160, 3036)
+sum(dengue_reports_paho)
+```
+
+
+CP-specific cumulative incidence per 100.000 per Period
+```{r}
+DENV_cases_CP_Period <- DENV_cases_CP_Period %>%
+  filter(CP != "DD") %>%
+  left_join(DENV_Periods %>% dplyr::select(Period, Type, AvPop), by = "Period") %>%
+  left_join(CP_prop %>% dplyr::select(CP, Universo_prop_muni), by = "CP") %>%
+  mutate(
+    Population = round(AvPop * Universo_prop_muni),
+    Incidence = Cases / Population,
+    IncidE5 = round(Incidence * 100000)
+  )
+
+DENV_cases_CP_Period <- DENV_cases_CP_Period %>%
+  dplyr::select(-AvPop, -Universo_prop_muni)
+```
+
+```{r}
+incid_comparison_periods <- DENV_cases_CP_Period %>%
+  filter(Type == "Increase" & !(CP=="Unknown")) %>%
+  dplyr::select(CP, Period,IncidE5) %>%
+  pivot_wider(names_from = Period, values_from = IncidE5, names_prefix = "IncidE5_P")
+```
+
+```{r}
+write_xlsx(incid_comparison_periods, "Data/Cumulative_dengue_incid_CP_Period_02032026.xlsx")
+```
+
+
+Pairwise comparisons:
+```{r}
+# Correlations
+pearson_corrW1W2 <- cor.test(incid_comparison_periods$IncidE5_P2, incid_comparison_periods$IncidE5_P4, method = "pearson")
+kendall_tauW1W2 <- cor.test(incid_comparison_periods$IncidE5_P2, incid_comparison_periods$IncidE5_P4, method = "kendall")
+spearman_rhoW1W2 <- cor.test(incid_comparison_periods$IncidE5_P2, incid_comparison_periods$IncidE5_P4, method = "spearman")
+```
+
+Assumption of pearson correlation is that the data are approximately normally distributed
+
+Plotting a histogram & qqplot to inspect distribution of aggregated cases:
+```{r}
+ggplot(incid_comparison_periods, aes(x = IncidE5_P2)) +
+  geom_histogram(aes(y = ..density..), bins = 10, fill = "lightblue", color = "black") + geom_density(color = "red", linewidth = 1) +
+  labs(title = "Distribution of IncidE5_P2", x = "Incidence", y = "Density")
+
+qqnorm(incid_comparison_periods$IncidE5_P2)
+qqline(incid_comparison_periods$IncidE5_P2, col = "red")
+```
+These data do not show the typical bell curve expected for a normal distribution
+QQPlot also shows deviation from normal distribution
+
+Shapiro wilk test to formally test normality:
+```{r}
+IncidE5_Periods_forS <- incid_comparison_periods %>% pivot_longer(cols = starts_with("IncidE5_P"), names_to = "Period", values_to = "Incidence")
+
+Normality_waves <- IncidE5_Periods_forS %>%  group_by(Period) %>% shapiro_test(Incidence) %>% mutate(statistic=round(statistic,2), p=round(p,4))
+```
+non-normal
+
+--> conclusion: work with Spearman correlation
+
+
+Spearman & Kendall correlation matrix (each time 1-on-1 correlation between periods)
+```{r}
+# Keep only incidence columns & rename periods to waves
+IncidE5_Waves_overall <- incid_comparison_periods %>%
+  dplyr::select(starts_with("IncidE5_P")) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  rename_with(~ paste0("Wave ", as.numeric(gsub("IncidE5_P", "", .x)) / 2))
+
+# Spearman correlation
+Spearman_cor_matrix <- cor(IncidE5_Waves_overall, method = "spearman", use = "complete.obs")
+Kendall_tau_matrix <- cor(IncidE5_Waves_overall, method = "kendall", use = "complete.obs")
+
+# View matrix
+#print(Spearman_cor_matrix)
+library(corrplot)
+corrplot(Spearman_cor_matrix, method = "color", type = "upper", 
+         tl.col = "black", tl.srt = 45, addCoef.col = "black")
+
+corrplot(Kendall_tau_matrix, method = "color", type = "upper", 
+         tl.col = "black", tl.srt = 45, addCoef.col = "black")
+```
+
+Plotting uncertainty on these correlation estimates:
+```{r}
+wave_names <- paste0("Wave ", 1:6)
+pairs <- combn(wave_names, 2, simplify = FALSE)
+
+results <- data.frame(
+  wave1 = character(),
+  wave2 = character(),
+  method = character(),
+  correlation = numeric(),
+  p_value = numeric(),
+  stringsAsFactors = FALSE
+)
+
+df <- IncidE5_Waves_overall
+
+for (p in pairs) {
+  # Spearman correlation test
+  spearman_test <- cor.test(
+    df[[p[1]]], df[[p[2]]],
+    method = "spearman",
+    use = "complete.obs"
+  )
+  
+  results <- rbind(
+    results,
+    data.frame(
+      wave1 = p[1],
+      wave2 = p[2],
+      method = "Spearman",
+      correlation = round(spearman_test$estimate, 3),
+      p_value = spearman_test$p.value
+    )
+  )
+  
+  # Kendall correlation test
+  kendall_test <- cor.test(
+    df[[p[1]]], df[[p[2]]],
+    method = "kendall",
+    use = "complete.obs"
+  )
+  
+  results <- rbind(
+    results,
+    data.frame(
+      wave1 = p[1],
+      wave2 = p[2],
+      method = "Kendall",
+      correlation = round(kendall_test$estimate, 3),
+      p_value = kendall_test$p.value
+    )
+  )
+}
+
+# Adjust p-values separately by method
+results$p_value_adj <- NA
+results$p_value_adj[results$method == "Spearman"] <- round(p.adjust(results$p_value[results$method == "Spearman"], method = "holm"),4)
+results$p_value_adj[results$method == "Kendall"] <- round(p.adjust(results$p_value[results$method == "Kendall"], method = "holm"),4)
+
+spearman_results <- subset(results, method == "Spearman")
+kendall_results  <- subset(results, method == "Kendall")
+
+# View Spearman results
+print(spearman_results)
+
+# View Kendall results
+print(kendall_results)
+```
+
+
+Agreement/consistency among several periods: Kendall's W (also non-parametric)
+```{r}
+# Prepare data: rows = CPs, columns = periods (incidence values)
+incidence_matrix_all <- as.matrix(IncidE5_Waves_overall)
+incidence_matrix_F3 <- incidence_matrix_all[, 1:3]
+incidence_matrix_L3 <- incidence_matrix_all[, 4:6]
+incidence_matrix_W4W6 <- incidence_matrix_all[, c(4,6)]
+
+# Compute Kendall's W
+kendall_w_all <- kendall(incidence_matrix_all,correct=T) #individual test showed ties, so we need to put the correction for ties as True
+print("Kendall W across all Periods:")
+kendall_w_all
+kendall_w_F3 <- kendall(incidence_matrix_F3,correct=T)
+print("Kendall W across first 3 Periods:")
+kendall_w_F3
+kendall_w_L3 <- kendall(incidence_matrix_L3,correct=T)
+print("Kendall W across last 3 Periods:")
+kendall_w_L3
+kendall_w_W4W6 <- kendall(incidence_matrix_W4W6,correct=T)
+print("Kendall W 2018 and 2022 Waves:")
+kendall_w_W4W6
+```
+
+
+
+
+# AGE DISTRIBUTION PER INCREASE
+Calculating incidence (based on the age-stratified pop averaged across SE's)
+```{r}
+Age_prop <- read_excel("Data/Population counts and proportions Municipio Cfgos_12-24_v16062025.xlsx", sheet="Sex and Age groups", col_types=c("text", "numeric","numeric"))
+Age_prop$ages <- ages
+```
+
+```{r}
+DENV_data_CP_AGEGR_SE_withNA <- DENV_data_CP_AGEGR_SE
+```
+
+```{r}
+DENV_data_CP_AGEGR_SE <- DENV_data_CP_AGEGR_SE %>%
+  filter(CP != "Unknown" & !(is.na(Age_Gr))) %>%
+  left_join(DENV_Periods %>% dplyr::select(Period, Type, AvPop), by = "Period") %>%
+  left_join(CP_prop %>% dplyr::select(CP, Universo_prop_muni), by = "CP") %>%
+  left_join(Age_prop %>% dplyr::select(ages, Prop_pop), by = c("Age_Gr"="ages")) %>%
+  mutate(
+    Population = round(AvPop*Universo_prop_muni*Prop_pop),
+    Incidence = Cases / Population,
+    IncidE5 = round(Incidence * 100000)
+  )
+
+DENV_data_CP_AGEGR_SE <- DENV_data_CP_AGEGR_SE %>%
+  dplyr::select(-AvPop, -Universo_prop_muni, -Prop_pop)
+```
+
+```{r}
+DENV_AGEGR_Period <- DENV_data_CP_AGEGR_SE_withNA %>%   filter(!(is.na(Age_Gr))) %>% group_by(Period,Period_type,Age_Gr) %>% summarise(Cases=sum(Cases)) %>% ungroup %>% 
+  left_join(DENV_Periods %>% dplyr::select(Period, Type, AvPop), by = "Period") %>%
+  left_join(Age_prop %>% dplyr::select(ages, Prop_pop), by = c("Age_Gr"="ages")) %>%
+  mutate(Population = round(AvPop*Prop_pop),
+    Incidence = Cases / Population,
+    IncidE5 = round(Incidence * 100000))
+
+DENV_AGEGR_Period <- DENV_AGEGR_Period %>%
+  dplyr::select(-AvPop, -Prop_pop)
+```
+
+
+```{r}
+DENV_AGEGR_Period$Age_Gr <- factor(DENV_AGEGR_Period$Age_Gr, levels = ages, ordered = TRUE) #to ensure bars are not plotted alphabetically
+
+ggplot(DENV_AGEGR_Period[DENV_AGEGR_Period$Period==2,], aes(x = Age_Gr, y = IncidE5)) + geom_bar(stat = 'identity', fill="#115E67") + theme_light() + theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size=17, face = "bold"), axis.title.x = element_text(margin = margin(t = 12), size = 18, face = "bold"), axis.text.y = element_text(size=17), axis.title.y = element_text(margin = margin(r = 10), size = 18, face = "bold"), panel.grid = element_blank(), panel.border = element_rect(color = 'grey')) + xlab("Age Group") + ylab("Dengue incidence per 100.000")
+ggsave("Figures/Age distribution per CP/Agedistribution_wave1.png", width = 8, height = 6, dpi = 300)
+
+ggplot(DENV_AGEGR_Period[DENV_AGEGR_Period$Period==4,], aes(x = Age_Gr, y = IncidE5)) + geom_bar(stat = 'identity', fill="#115E67") + theme_light() + theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size=17, face = "bold"), axis.title.x = element_text(margin = margin(t = 12), size = 18, face = "bold"), axis.text.y = element_text(size=17), axis.title.y = element_text(margin = margin(r = 10), size = 18, face = "bold"), panel.grid = element_blank(), panel.border = element_rect(color = 'grey')) + xlab("Age Group") + ylab("Dengue incidence per 100.000")
+ggsave("Figures/Age distribution per CP/Agedistribution_wave2.png", width = 8, height = 6, dpi = 300)
+
+ggplot(DENV_AGEGR_Period[DENV_AGEGR_Period$Period==6,], aes(x = Age_Gr, y = IncidE5)) + geom_bar(stat = 'identity', fill="#115E67") + theme_light() + theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size=17, face = "bold"), axis.title.x = element_text(margin = margin(t = 12), size = 18, face = "bold"), axis.text.y = element_text(size=17), axis.title.y = element_text(margin = margin(r = 10), size = 18, face = "bold"), panel.grid = element_blank(), panel.border = element_rect(color = 'grey')) + xlab("Age Group") + ylab("Dengue incidence per 100.000")
+ggsave("Figures/Age distribution per CP/Agedistribution_wave3.png", width = 8, height = 6, dpi = 300)
+
+ggplot(DENV_AGEGR_Period[DENV_AGEGR_Period$Period==8,], aes(x = Age_Gr, y = IncidE5)) + geom_bar(stat = 'identity', fill="#115E67") + theme_light() + theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size=17, face = "bold"), axis.title.x = element_text(margin = margin(t = 12), size = 18, face = "bold"), axis.text.y = element_text(size=17), axis.title.y = element_text(margin = margin(r = 10), size = 18, face = "bold"), panel.grid = element_blank(), panel.border = element_rect(color = 'grey')) + xlab("Age Group") + ylab("Dengue incidence per 100.000")
+ggsave("Figures/Age distribution per CP/Agedistribution_wave4.png", width = 8, height = 6, dpi = 300)
+
+ggplot(DENV_AGEGR_Period[DENV_AGEGR_Period$Period==10,], aes(x = Age_Gr, y = IncidE5)) + geom_bar(stat = 'identity', fill="#115E67") + theme_light() + theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size=17, face = "bold"), axis.title.x = element_text(margin = margin(t = 12), size = 18, face = "bold"), axis.text.y = element_text(size=17), axis.title.y = element_text(margin = margin(r = 10), size = 18, face = "bold"), panel.grid = element_blank(), panel.border = element_rect(color = 'grey')) + xlab("Age Group") + ylab("Dengue incidence per 100.000")
+ggsave("Figures/Age distribution per CP/Agedistribution_wave5.png", width = 8, height = 6, dpi = 300)
+
+ggplot(DENV_AGEGR_Period[DENV_AGEGR_Period$Period==12,], aes(x = Age_Gr, y = IncidE5)) + geom_bar(stat = 'identity', fill="#115E67") + theme_light() + theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size=17, face = "bold"), axis.title.x = element_text(margin = margin(t = 12), size = 18, face = "bold"), axis.text.y = element_text(size=17), axis.title.y = element_text(margin = margin(r = 10), size = 18, face = "bold"), panel.grid = element_blank(), panel.border = element_rect(color = 'grey')) + xlab("Age Group") + ylab("Dengue incidence per 100.000")
+ggsave("Figures/Age distribution per CP/Agedistribution_wave6.png", width = 8, height = 6, dpi = 300)
+```
+```{r}
+write_xlsx(DENV_data_CP_AGEGR_SE, "Data/DENV11-22_incidence_CP_AGE_GR_SE_v23012025.xlsx")
+```
+
+
+Percentage of cases and age specific incidence in children, elderly, adults
+```{r}
+ages_children <- c("0","1","2","3","4","5-9","10-14","15-19")
+ages_adults <- c("20-24","25-29","30-34","35-39","40-44","45-49","50-54","55-59")
+ages_elderly <- c("60-64","65-69","70-74","75-79","80-84","85+")
+
+DENV_Waves <- DENV_Periods %>% filter(Type=="Increase")
+Age_summary <- data.frame(Period=DENV_Waves$Period, AvPop=DENV_Waves$AvPop)
+Age_summary$Cases_knownage <- NA
+Age_summary$Cases_children <- NA
+Age_summary$Cases_adults <- NA
+Age_summary$Cases_elderly <- NA
+Age_summary$Max_IncidE5 <- NA
+Age_summary$Median_age <- NA
+
+for(i in 1:nrow(DENV_Waves)){
+  
+  subset_data <- DENV_AGEGR_Period[DENV_AGEGR_Period$Period==DENV_Waves$Period[i], ]
+  tot_cases <- sum(subset_data$Cases)
+  Age_summary$Cases_knownage[i] <- tot_cases
+  
+  #Max incidence E5
+  Age_summary$Max_IncidE5[i] <- as.character(subset_data$Age_Gr[which.max(subset_data$IncidE5)])
+  
+  #Median age
+  subset_data$cum_cases <- cumsum(subset_data$Cases)
+  Age_summary$Median_age[i] <- as.character(subset_data$Age_Gr[which(subset_data$cum_cases >=tot_cases/2)[1]])
+  
+  #Cases children, adults, elderly
+  Age_summary$Cases_children[i] <- sum(subset_data$Cases[subset_data$Age_Gr %in% ages_children])
+  Age_summary$Cases_adults[i] <- sum(subset_data$Cases[subset_data$Age_Gr %in% ages_adults])
+  Age_summary$Cases_elderly[i] <- sum(subset_data$Cases[subset_data$Age_Gr %in% ages_elderly])
+}
+
+age_prop_children <- sum(Age_prop$Prop_pop[Age_prop$ages %in% ages_children])
+Age_summary$Perc_cases_children <- Age_summary$Cases_children/Age_summary$Cases_knownage*100
+Age_summary$IncidE5_children <- Age_summary$Cases_children/(Age_summary$AvPop*age_prop_children)*100000
+
+age_prop_adults <- sum(Age_prop$Prop_pop[Age_prop$ages %in% ages_adults])
+Age_summary$Perc_cases_adults <- Age_summary$Cases_adults/Age_summary$Cases_knownage*100
+Age_summary$IncidE5_adults <- Age_summary$Cases_adults/(Age_summary$AvPop*age_prop_adults)*100000
+
+age_prop_elderly <- sum(Age_prop$Prop_pop[Age_prop$ages %in% ages_elderly])
+Age_summary$Perc_cases_elderly <- Age_summary$Cases_elderly/Age_summary$Cases_knownage*100
+Age_summary$IncidE5_elderly <- Age_summary$Cases_elderly/(Age_summary$AvPop*age_prop_elderly)*100000
+```
+
+
+
+# OVERLAP 2014 Wave and 2018 Wave in children under 4
+Children under 4 (so 0 to 3):
+```{r}
+#Age specific population proportion
+prop_U4 <- Age_prop %>%
+  filter(ages %in% c("0","1","2","3")) %>%summarise(Prop_pop = sum(Prop_pop)) %>%
+  pull(Prop_pop)
+
+#Summarising dengue cases P8 under 4
+DENV_data_CP_P8_childrenU4 <- DENV_data_CP_AGEGR_SE %>%
+  dplyr::filter(Age_Gr %in% c("0","1","2","3") & Period == 8, !(CP=="DD")) %>%
+  group_by(Period, CP) %>% summarise(Cases = sum(Cases), .groups = "drop")
+
+#Calculating cumulative incidence per 100.000
+DENV_data_CP_P8_childrenU4 <- DENV_data_CP_P8_childrenU4 %>%
+  left_join(DENV_Periods %>% dplyr::select(Period, AvPop), by = "Period") %>%
+  left_join(CP_prop %>% dplyr::select(CP, Universo_prop_muni), by = "CP") %>%
+  mutate(
+    Population = round(AvPop * Universo_prop_muni * prop_U4),
+    Incidence  = Cases / Population,
+    IncidE5    = round(Incidence * 100000)
+  ) %>%
+  dplyr::select(-AvPop, -Universo_prop_muni)
+```
+
+```{r}
+write_xlsx(DENV_data_CP_P8_childrenU4, "Data/Cumulative_dengue_incid_under4_CP_Period8_23012026.xlsx")
+```
+
+```{r}
+spearman_2014_2018 <- cor.test(incid_comparison_periods$IncidE5_P4, incid_comparison_periods$IncidE5_P8, method = "spearman")
+kendall_2014_2018 <- cor.test(incid_comparison_periods$IncidE5_P4, incid_comparison_periods$IncidE5_P8, method = "kendall")
+print("Spearman correlation incidence 2014 vs 2018 wave (total):")
+spearman_2014_2018
+print("Kendall's tau incidence 2014 vs 2018 wave (total):")
+kendall_2014_2018
+
+spearman_2014_2018U4 <- cor.test(incid_comparison_periods$IncidE5_P4, DENV_data_CP_P8_childrenU4$IncidE5, method = "spearman")
+kendall_2014_2018U4 <- cor.test(incid_comparison_periods$IncidE5_P4, DENV_data_CP_P8_childrenU4$IncidE5, method = "kendall")
+print("\n Spearman correlation incidence 2014 vs 2018 wave under 4:")
+spearman_2014_2018U4
+print("\n Kendall's tau incidence 2014 vs 2018 wave under 4:")
+kendall_2014_2018U4
+```
+
+
+
+# MISSINGS IN CP AND AGE GROUP PER PERIOD
+CP Unknown or DD, Age_Gr NA
+```{r}
+#Wave 1
+CP_NA_W1 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==2 & DENV_data_CP_AGEGR_SE_withNA$CP %in% c("DD","Unknown")])
+Age_NA_W1 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==2 & is.na(DENV_data_CP_AGEGR_SE_withNA$Age_Gr)])
+cases_W1 <- DENV_Periods$Cases[DENV_Periods$Period==2]
+cat(paste0("CP missings Wave 1: ",CP_NA_W1," cases; ",round(CP_NA_W1/cases_W1*100,2),"% of ",cases_W1," cases", "\n"))
+cat(paste0("Age missings Wave 1: ",Age_NA_W1," cases; ",round(Age_NA_W1/cases_W1*100,2),"% of ",cases_W1," cases", "\n\n"))
+
+#Wave 2
+CP_NA_W2 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==4 & DENV_data_CP_AGEGR_SE_withNA$CP %in% c("DD","Unknown")])
+Age_NA_W2 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==4 & is.na(DENV_data_CP_AGEGR_SE_withNA$Age_Gr)])
+cases_W2 <- DENV_Periods$Cases[DENV_Periods$Period==4]
+cat(paste0("CP missings Wave 2: ",CP_NA_W2," cases; ",round(CP_NA_W2/cases_W2*100,2),"% of ",cases_W2," cases", "\n"))
+cat(paste0("Age missings Wave 2: ",Age_NA_W2," cases; ",round(Age_NA_W2/cases_W2*100,2),"% of ",cases_W2," cases", "\n\n"))
+
+#Wave 3
+CP_NA_W3 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==6 & DENV_data_CP_AGEGR_SE_withNA$CP %in% c("DD","Unknown")])
+Age_NA_W3 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==6 & is.na(DENV_data_CP_AGEGR_SE_withNA$Age_Gr)])
+cases_W3 <- DENV_Periods$Cases[DENV_Periods$Period==6]
+cat(paste0("CP missings Wave 3: ",CP_NA_W3," cases; ",round(CP_NA_W3/cases_W3*100,2),"% of ",cases_W3," cases", "\n"))
+cat(paste0("Age missings Wave 3: ",Age_NA_W3," cases; ",round(Age_NA_W3/cases_W3*100,2),"% of ",cases_W3," cases", "\n\n"))
+
+#Wave 4
+CP_NA_W4 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==8 & DENV_data_CP_AGEGR_SE_withNA$CP %in% c("DD","Unknown")])
+Age_NA_W4 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==8 & is.na(DENV_data_CP_AGEGR_SE_withNA$Age_Gr)])
+cases_W4 <- DENV_Periods$Cases[DENV_Periods$Period==8]
+AgeORCP_NA_W4 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==8 & (is.na(DENV_data_CP_AGEGR_SE_withNA$Age_Gr) | DENV_data_CP_AGEGR_SE_withNA$CP %in% c("DD","Unknown"))])
+cases_W4 <- DENV_Periods$Cases[DENV_Periods$Period==8]
+cat(paste0("CP missings Wave 4: ",CP_NA_W4," cases; ",round(CP_NA_W4/cases_W4*100,2),"% of ",cases_W4," cases", "\n"))
+cat(paste0("Age missings Wave 4: ",Age_NA_W4," cases; ",round(Age_NA_W4/cases_W4*100,2),"% of ",cases_W4," cases", "\n"))
+cat(paste0("Age or CP missings Wave 4: ",AgeORCP_NA_W4," cases; ",round(AgeORCP_NA_W4/cases_W4*100,2),"% of ",cases_W4," cases", "\n\n"))
+
+#Wave 5
+CP_NA_W5 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==10 & DENV_data_CP_AGEGR_SE_withNA$CP %in% c("DD","Unknown")])
+Age_NA_W5 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==10 & is.na(DENV_data_CP_AGEGR_SE_withNA$Age_Gr)])
+cases_W5 <- DENV_Periods$Cases[DENV_Periods$Period==10]
+cat(paste0("CP missings Wave 5: ",CP_NA_W5," cases; ",round(CP_NA_W5/cases_W5*100,2),"% of ",cases_W5," cases", "\n"))
+cat(paste0("Age missings Wave 5: ",Age_NA_W5," cases; ",round(Age_NA_W5/cases_W5*100,2),"% of ",cases_W5," cases", "\n\n"))
+
+#Wave 6
+CP_NA_W6 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==12 & DENV_data_CP_AGEGR_SE_withNA$CP %in% c("DD","Unknown")])
+Age_NA_W6 <- sum(DENV_data_CP_AGEGR_SE_withNA$Cases[DENV_data_CP_AGEGR_SE_withNA$Period==12 & is.na(DENV_data_CP_AGEGR_SE_withNA$Age_Gr)])
+cases_W6 <- DENV_Periods$Cases[DENV_Periods$Period==12]
+cat(paste0("CP missings Wave 6: ",CP_NA_W6," cases; ",round(CP_NA_W6/cases_W6*100,2),"% of ",cases_W6," cases", "\n"))
+cat(paste0("Age missings Wave 6: ",Age_NA_W6," cases; ",round(Age_NA_W6/cases_W6*100,2),"% of ",cases_W6," cases", "\n"))
+```
+
+
+
+# ENTOMOLOGICAL DATA: HOUSE INDEX CALCULATION
+```{r}
+entomo_df <- read_excel("Data/Entomo_surveillance_11-24_secondary_DB_Month_CP_v05082025.xlsx")
+```
+
+Adding Period info to entomo dataset
+```{r}
+# Create a YM column combining year and month info for entomo data (set day = 1)
+entomo_df <- entomo_df %>%
+  mutate(YM = make_date(Year, Month, 1))
+
+# Create start and end date columns for DENV periods
+DENV_Periods <- DENV_Periods %>%
+  mutate(Start_YM=make_date(Start_Year, Start_Month, 1), End_YM=make_date(End_Year, End_Month, days_in_month(End_Month)))
+
+# Match by innerjoin
+entomo_df <- entomo_df %>% inner_join(DENV_Periods, join_by(between(YM, Start_YM, End_YM))) %>%
+  dplyr::select(-Start_YM, -End_YM, -YM)  # remove helper columns
+```
+
+
+```{r}
+entomo_HI_Period <- entomo_df %>% filter (Type == "Increase" & !(CP=="DD")) %>% group_by(CP, Period) %>% summarise(Inspected_houses=sum(Inspected_houses), Houses_pos_IS=sum(Houses_pos_IS)) %>% mutate(HI_E2=round(Houses_pos_IS/Inspected_houses*100,2))
+```
+
+```{r}
+HI_comparison_periods <- entomo_HI_Period %>%
+  dplyr::select(CP, Period, HI_E2) %>% arrange(CP) %>% mutate(W_label = paste0("W", Period / 2)) %>% dplyr::select(-Period) %>% pivot_wider(names_from = W_label, values_from = HI_E2)
+```
+
+```{r}
+write_xlsx(HI_comparison_periods, "Data/Entomo_HI_E2_CP_Period_23012026.xlsx")
+```
+
+
+Spearman & Kendall correlation matrix (each time 1-on-1 correlation between periods)
+```{r}
+HI_values <- HI_comparison_periods %>% ungroup() %>% dplyr::select(-CP)
+# Spearman correlation
+Spearman_cor_matrix_HI <- cor(HI_values, method = "spearman", use = "complete.obs")
+Kendall_tau_matrix_HI <- cor(HI_values, method = "kendall", use = "complete.obs")
+
+# View matrix
+#print(Spearman_cor_matrix)
+library(corrplot)
+corrplot(Spearman_cor_matrix_HI, method = "color", type = "upper", 
+         tl.col = "black", tl.srt = 45, addCoef.col = "black")
+
+corrplot(Kendall_tau_matrix_HI, method = "color", type = "upper", 
+         tl.col = "black", tl.srt = 45, addCoef.col = "black")
+```
+
+Plotting uncertainty on these correlation estimates:
+```{r}
+wave_names <- paste0("W", 1:6)
+pairs <- combn(wave_names, 2, simplify = FALSE)
+
+results <- data.frame(
+  wave1 = character(),
+  wave2 = character(),
+  method = character(),
+  correlation = numeric(),
+  p_value = numeric(),
+  stringsAsFactors = FALSE
+)
+
+df <- HI_values
+
+for (p in pairs) {
+  # Spearman correlation test
+  spearman_test <- cor.test(
+    df[[p[1]]], df[[p[2]]],
+    method = "spearman",
+    use = "complete.obs"
+  )
+  
+  results <- rbind(
+    results,
+    data.frame(
+      wave1 = p[1],
+      wave2 = p[2],
+      method = "Spearman",
+      correlation = round(spearman_test$estimate, 3),
+      p_value = spearman_test$p.value
+    )
+  )
+  
+  # Kendall correlation test
+  kendall_test <- cor.test(
+    df[[p[1]]], df[[p[2]]],
+    method = "kendall",
+    use = "complete.obs"
+  )
+  
+  results <- rbind(
+    results,
+    data.frame(
+      wave1 = p[1],
+      wave2 = p[2],
+      method = "Kendall",
+      correlation = round(kendall_test$estimate, 3),
+      p_value = kendall_test$p.value
+    )
+  )
+}
+
+# Adjust p-values separately by method
+results$p_value_adj <- NA
+results$p_value_adj[results$method == "Spearman"] <- p.adjust(results$p_value[results$method == "Spearman"], method = "holm")
+results$p_value_adj[results$method == "Kendall"] <- p.adjust(results$p_value[results$method == "Kendall"], method = "holm")
+
+spearman_results <- subset(results, method == "Spearman")
+kendall_results  <- subset(results, method == "Kendall")
+
+# View Spearman results
+print(spearman_results)
+
+# View Kendall results
+print(kendall_results)
+```
+
+
+Overall concordance: Kendall W:
+```{r}
+kendall_W_entomo <- kendall(HI_values)
+print("Kendall W House indices across all Periods:")
+kendall_W_entomo
+```
+
+
+Calculation of rank-based correspondence in CP-specific house indices and dengue incidence for every Period:
+```{r}
+# Define wave names for HI_values (W1-W6) and match to IncidE5_Waves (Wave 1-Wave 6)
+wave_names_HI <- paste0("W", 1:6)
+wave_names_Inc <- paste("Wave", 1:6)
+
+# Initialize results dataframe
+results <- data.frame(
+  wave = character(),
+  method = character(),
+  correlation = numeric(),
+  p_value = numeric(),
+  stringsAsFactors = FALSE
+)
+
+# Loop through each wave and calculate correlations
+for (i in 1:length(wave_names_HI)) {
+  hi_col <- wave_names_HI[i]
+  inc_col <- wave_names_Inc[i]
+  
+  # Check if columns exist in their respective datasets
+  if (hi_col %in% names(HI_values) & inc_col %in% names(IncidE5_Waves_overall)) {
+    
+    # Extract vectors and ensure same length
+    hi_data <- HI_values[[hi_col]]
+    inc_data <- IncidE5_Waves_overall[[inc_col]]
+    
+    # Combine and remove missing data
+    complete_data <- na.omit(data.frame(hi = hi_data, inc = inc_data))
+    
+    # Spearman correlation
+    spearman_test <- cor.test(
+      complete_data$hi, complete_data$inc,
+      method = "spearman",
+      use = "complete.obs"
+    )
+    
+    results <- rbind(
+      results,
+      data.frame(
+        wave = inc_col,
+        method = "Spearman",
+        correlation = round(spearman_test$estimate, 3),
+        p_value = spearman_test$p.value
+      )
+    )
+    
+    # Kendall correlation
+    kendall_test <- cor.test(
+      complete_data$hi, complete_data$inc,
+      method = "kendall",
+      use = "complete.obs"
+    )
+    
+    results <- rbind(
+      results,
+      data.frame(
+        wave = inc_col,
+        method = "Kendall",
+        correlation = round(kendall_test$estimate, 3),
+        p_value = kendall_test$p.value
+      )
+    )
+  }
+}
+
+# Adjust p-values separately for each method
+results$p_value_adj <- NA
+results$p_value_adj[results$method == "Spearman"] <- p.adjust(results$p_value[results$method == "Spearman"], method = "holm")
+results$p_value_adj[results$method == "Kendall"] <- p.adjust(results$p_value[results$method == "Kendall"], method = "holm")
+
+# Separate results if desired
+spearman_results <- subset(results, method == "Spearman")
+kendall_results  <- subset(results, method == "Kendall")
+
+# View results
+print(spearman_results)
+print(kendall_results)
+```
+
+
+
+#CP CHARACTERISTICS
+```{r, eval=F}
+Mzlist <- read_excel("Data/Population counts and proportions Municipio Cfgos_12-24_v16062025.xlsx", sheet="Viviendas per Mz", col_types = c("text", "text", "text", "numeric", "text", "text", "numeric", "numeric"))
+```
+
+```{r, eval=F}
+CP_info <- Mzlist %>% group_by(CP) %>% summarise(Houseblocks=n(),Households=sum(Universo))
+CP_info$Pop2012 <- round(CP_prop$Universo_prop_muni*Pop_byYear$Population_Muni[Pop_byYear$Year==2012])
+```
+
+```{r, eval=F}
+sf_CP <- st_read("Layers/Consejo Popular/Consejo Popular Cfgos 19_11_2024.shp")
+
+CP_key <- data.frame(Data_CP=c("BUENA VISTA","CAONAO","CASTILLO CEN","CENTRO HISTORICO","GUAOS","JUANITA I","JUANITA II","JUNCO SUR","LA BARRERA", "LA GLORIA","PARAISO","PASTORITA","PEPITO TEY","PUEBLO GRIFFO","PUNTA GORDA","RANCHO LUNA","REINA","SAN LAZARO","TULIPAN"),sf_CP=c("Buena Vista","Caonao", "Castillo-CEN","Centro Histórico","Guaos","Juanita 1","Juanita 2","Junco Sur","La Barrera","La Gloria","Paraiso","Pastorita","Pepito Tey","Pueblo Griffo", "Punta Gorda","Junco-Rancho Luna","Reina","San Lázaro","Tulipán"))
+
+for (i in 1:nrow(sf_CP)){
+  sf_CP$CP[i] <- CP_key$Data_CP[CP_key$sf_CP==sf_CP$NOMBRE[i]]
+}
+```
+
+Surface area and centrality of CPs
+```{r, eval=F}
+#Surface Area
+sf_CP$Surface_Area <- as.numeric(st_area(sf_CP)) #in m²
+
+#Centrality
+## Generating overall and CP-specific centroids
+sf_CP$centroid <- st_centroid(sf_CP$geometry)
+municip_union <- st_union(sf_CP$geometry)
+overall_centroid <- st_centroid(municip_union)
+
+## Calculating max distance to center based on bbox
+bbox_union <- st_bbox(municip_union)
+bbox_corners <- matrix(
+  c(bbox_union$xmin, bbox_union$ymin,
+    bbox_union$xmin, bbox_union$ymax,
+    bbox_union$xmax, bbox_union$ymin,
+    bbox_union$xmax, bbox_union$ymax),
+  ncol = 2, byrow = TRUE)
+bbox_points <- st_sfc(lapply(1:nrow(bbox_corners), function(i) st_point(bbox_corners[i, ])), crs = st_crs(sf_CP)) #converting bbox corners to points (to calculate distance from center)
+dist_to_corners <- st_distance(overall_centroid, bbox_points)
+max_radius <- max(dist_to_corners)
+
+# Calculating CP-specific distance to center
+sf_CP$dist_to_center <- as.numeric(st_distance(sf_CP$centroid,overall_centroid))
+sf_CP$rel_dist_to_center <- as.numeric(sf_CP$dist_to_center/max_radius)
+```
+
+```{r, eval=F}
+st_write(overall_centroid, "Layers/Centroid_municip_Cfgos.shp", delete_layer=T)
+```
+
+
+Calculating Population density (based on 2012 population)
+```{r, eval=F}
+CP_info <- CP_info %>%
+  left_join(sf_CP %>% dplyr::select(CP, Surface_Area, dist_to_center, rel_dist_to_center, geometry, centroid), by = "CP") %>% 
+  mutate(Pop_density_km2 = (Pop2012 / Surface_Area) * 1e6,
+         within_quarter_radius = ifelse(rel_dist_to_center <= 0.25, 1, 0),
+         density_over1000 = ifelse(Pop_density_km2 > 1000, 1, 0))
+```
+
+
+With cutoffs of 1000 individuals per km², and distance of max one quarter to center you get the same division of CPs
+
+Centrality:
+```{r, eval=F}
+CP_info <- CP_info %>% mutate(Category = ifelse(within_quarter_radius == 1 & density_over1000 == 1, "Central", "Peripheral"), Number=row_number())
+```
+
+```{r, eval=F}
+CP_info_clean_sf <- CP_info %>% dplyr::select(Number, CP, Category, Houseblocks, Households, Pop2012, Surface_Area, Pop_density_km2, rel_dist_to_center, geometry, centroid)
+CP_info_clean <- CP_info_clean_sf %>% dplyr::select(-geometry, -centroid)
+```
+
+```{r, eval=F}
+#st_write(CP_info_clean_sf, "Layers/Consejo Popular//CP_characteristics_v14082025.shp")
+#write_xlsx(CP_info_clean, "Data/CP_characteristics_v14082025.xlsx")
+```
+
+```{r}
+CP_info <- read_excel("Data/CP_characteristics_v14082025.xlsx")
+```
+
+
+# DIFFERENCE WAVE-SPECIFIC INCIDENCE CENTRAL vs PERIPHERAL CPs
+```{r}
+IncidE5_Waves_perCat <- incid_comparison_periods %>% left_join(CP_info %>%
+  dplyr::select(CP, Category), by = "CP") %>%
+  pivot_longer(cols = starts_with("IncidE5_P"), names_to = "Period", values_to = "Incidence")
+
+IncidE5_wave4_under4_perCat <- DENV_data_CP_P8_childrenU4 %>% left_join(CP_info %>%
+  dplyr::select(CP, Category), by = "CP")
+```
+
+Checking differences between Categories in every wave? 
+
+Possibility A: t-test
+Assumptions: Normality and equal variance in each group
+```{r}
+#Normality assumption
+Normality <- IncidE5_Waves_perCat %>%  group_by(Period, Category) %>% shapiro_test(Incidence) %>% mutate(statistic=round(statistic,2))
+Normality[Normality$p<=0.05,]
+
+NormalityP8U4 <- IncidE5_wave4_under4_perCat %>%  group_by(Category) %>% shapiro_test(IncidE5) %>% mutate(statistic=round(statistic,2))
+NormalityP8U4
+```
+Wave 1,2,3: normality assumption not met in all groups
+
+Possibility B: Wilcoxon rank-sum test (non-parametric) 
+
+```{r}
+# Ensure ordering: Central first, Peripheral second
+IncidE5_Waves_perCat <- IncidE5_Waves_perCat %>%
+  mutate(Category = factor(Category, levels = c("Central", "Peripheral")))
+
+#Wilcoxon tests (with correction for multiple testing)
+results <- IncidE5_Waves_perCat %>% group_by(Period) %>% 
+  wilcox_test(Incidence ~ Category, alternative = "greater") %>% ungroup() %>% 
+  adjust_pvalue(method = "holm")
+
+#Medians
+medians <- IncidE5_Waves_perCat %>% group_by(Period, Category) %>%
+  summarise(median_inc = median(Incidence), .groups = "drop")
+
+#Joint results
+wilcoxon_byCat <- left_join(results, medians, by = "Period")
+```
+
+```{r}
+write_xlsx(wilcoxon_byCat, "Data/Wilcoxon_results_incidence_CP_categories_v02032026.xlsx")
+```
+
+Children under 4 wave 4:
+```{r}
+# Ensure ordering: Central first, Peripheral second
+IncidE5_wave4_under4_perCat <- IncidE5_wave4_under4_perCat %>%
+  mutate(Category = factor(Category, levels = c("Central", "Peripheral")))
+
+# One-sided Wilcoxon test (Central > Peripheral)
+resultsP4U4 <- IncidE5_wave4_under4_perCat %>% 
+  wilcox_test(IncidE5 ~ Category, alternative = "greater") %>%
+  ungroup() 
+
+resultsP4U4
+
+# Medians
+median_P4U4 <- IncidE5_wave4_under4_perCat %>% group_by(Category) %>%
+  summarise(median_inc = median(IncidE5), .groups = "drop")
+
+median_P4U4
+```
+
+
+
+
+#ENTOMOLOGY CENTRAL vs PERIPHERAL CPs
+```{r}
+Entomo_Waves_perCat <- HI_comparison_periods %>% left_join(CP_info %>%
+  dplyr::select(CP, Category), by = "CP") %>%
+  pivot_longer(cols = starts_with("W"), names_to = "Wave", values_to = "HI") %>%
+  mutate(Category = factor(Category, levels = c("Central", "Peripheral")))
+```
+
+Checking differences between Categories in every wave? 
+
+Possibility A: t-test
+Assumptions: Normality and equal variance in each group
+```{r}
+#Normality assumption
+Normality_entomo <- Entomo_Waves_perCat %>%  group_by(Wave, Category) %>% shapiro_test(HI) %>% mutate(statistic=round(statistic,2))
+Normality_entomo[Normality_entomo$p<=0.05,]
+Normality_entomo$p <- round(Normality_entomo$p,4)
+```
+Normality assumption not met in each category --> non-parametric wilcoxon rank sum test
+
+
+Possibility B: Wilcoxon rank-sum test (non-parametric)
+```{r}
+#Wilcoxon tests (with correction for multiple testing)
+entomo_results <- Entomo_Waves_perCat %>% group_by(Wave) %>% wilcox_test(HI ~ Category, alternative = "greater") %>% ungroup() 
+
+#Correction for multiple testing
+entomo_results <- entomo_results %>% adjust_pvalue(method = "holm")
+
+#Medians
+entomo_medians <- Entomo_Waves_perCat %>% group_by(Wave, Category) %>%
+  summarise(median_HI = median(HI), .groups = "drop")
+
+#Joint results
+entomo_wilcoxon_byCat <- left_join(entomo_results, entomo_medians, by = "Wave")
+```
+
+```{r}
+write_xlsx(entomo_wilcoxon_byCat, "Data/Wilcoxon_results_entomoHI_CP_categories_v02032026.xlsx")
+```
