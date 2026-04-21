@@ -1,8 +1,8 @@
 # Spatiotemporal heterogeneity of dengue incidence in the municipality of Cienfuegos, Cuba: 2011–2022
 
-This repository contains the code accompanying the manuscript:
+## Authors
 
-**Eline Van Damme<sup>1†</sup>, Dayana Rodriguez Velazquez<sup>2†</sup>, Sonia Monteagudo Díaz<sup>3,4</sup>, Stijn Luca<sup>5</sup>, Luis Gerardo Morales Pérez<sup>3,4</sup>, Anoy González Vilches<sup>4</sup>, Hilda María Delgado Acosta<sup>4</sup>, Miladys Figal Hechavarría<sup>4</sup>, Yamil Antonio Sarria Bastida<sup>3,4</sup>, Katharina Kreppel<sup>1</sup>, Veerle Vanlerberghe<sup>1</sup>, Maria Eugenia Toledo Romani<sup>2</sup>**
+**Eline Van Damme<sup>1†</sup> - Dayana Rodriguez Velazquez<sup>2†</sup>, Sonia Monteagudo Díaz<sup>3,4</sup>, Stijn Luca<sup>5</sup>, Luis Gerardo Morales Pérez<sup>3,4</sup>, Anoy González Vilches<sup>4</sup>, Hilda María Delgado Acosta<sup>4</sup>, Miladys Figal Hechavarría<sup>4</sup>, Yamil Antonio Sarria Bastida<sup>3,4</sup>, Katharina Kreppel<sup>1</sup>, Veerle Vanlerberghe<sup>1</sup>, Maria Eugenia Toledo Romani<sup>2</sup>**
 
 *† These authors contributed equally to the manuscript.*
 
@@ -18,6 +18,10 @@ This repository contains the code accompanying the manuscript:
 
 - **Ir. Eline Van Damme** — elinevandmme@gmail.com
 - **Prof. dr. Maria Eugenia Toledo Romani** — mariaeugenia@ipk.sld.cu
+
+## Content of repository
+
+This repository contains the code accompanying the manuscript.
 
 ## Citation
 
